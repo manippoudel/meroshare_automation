@@ -9,6 +9,7 @@ module.exports = defineConfig({
     baseUrl:"https://meroshare.cdsc.com.np/", 
     // MeroShare can be slow to load from GitHub's servers
     pageLoadTimeout: 120000,
+    requestTimeout: 30000,
     env:{...process.env},
   },
 });
