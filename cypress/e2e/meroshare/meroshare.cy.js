@@ -29,7 +29,8 @@ membersInfo.forEach((member, index) => {
       totalIPOs: 0,
       eligibleIPOs: 0,
       appliedIPOs: [],
-      status: 'error',
+      // Stays like this until the site opens, so the workflow knows a retry is safe
+      status: 'site_not_opened',
       message: ''
     };
 
@@ -56,6 +57,9 @@ membersInfo.forEach((member, index) => {
       cy.intercept("POST", "https://webbackend.cdsc.com.np/api/meroShare/applicantForm/share/apply").as('apply_share');
 
       cy.visit('/');
+      cy.get('#username').should('be.visible').then(() => {
+        applicationResults.status = 'error';
+      });
       cy.login(result.password, result.username, result.dp).then((login) => {
         if (!login.ok) {
           applicationResults.status = 'login_failed';

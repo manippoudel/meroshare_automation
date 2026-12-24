@@ -7,6 +7,8 @@ module.exports = defineConfig({
       // implement node event listeners here
     },
     baseUrl:"https://meroshare.cdsc.com.np/", 
+    // MeroShare can be slow to load from GitHub's servers
+    pageLoadTimeout: 120000,
     env:{...process.env},
   },
 });

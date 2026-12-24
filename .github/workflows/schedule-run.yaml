@@ -77,6 +77,26 @@ jobs:
           browser: chrome
         continue-on-error: true
 
+      # Only when the page never opened: no login was tried, so nothing can be sent twice
+      - name: Check if a retry is safe
+        id: retry
+        if: steps.cypress.outcome == 'failure'
+        run: |
+          RESULT_FILE="cypress/results/$MEMBER_NAME-result.json"
+          if [ -f "$RESULT_FILE" ] && [ "$(jq -r '.status' "$RESULT_FILE")" = "site_not_opened" ]; then
+            rm "$RESULT_FILE"
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            sleep 30
+          fi
+
+      - name: Cypress retry for ${{ env.MEMBER_NAME }}
+        if: steps.retry.outputs.needed == 'true'
+        uses: cypress-io/github-action@v6
+        with:
+          browser: chrome
+          install: false
+        continue-on-error: true
+
       - name: Report result
         if: always()
         env:
