@@ -1,15 +1,31 @@
 name: Meroshare IPO Automation
 
 on:
-  push:
-    branches: ["main"]
-  pull_request:
-    branches: ["main"]
   schedule:
     - cron: "0 6 * * *"  # Runs daily at 6:00 AM UTC (11:45 AM NPT)
   workflow_dispatch:
+    inputs:
+      login_only:
+        description: "Only check that every member can log in (does not apply)"
+        type: boolean
+        default: true
+
+# Every run submits real applications, so runs start only on the schedule or by hand.
+permissions:
+  contents: read
 
 jobs:
+  # GitHub disables scheduled workflows after 60 days without repository activity.
+  # Enabling the workflow again on every run resets that countdown.
+  keep-schedule-alive:
+    runs-on: ubuntu-22.04
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/schedule-run.yaml/enable"
+
   cypress-run:
     runs-on: ubuntu-22.04
     timeout-minutes: 20
@@ -29,11 +45,13 @@ jobs:
           KITTA: ${{ secrets.KITTA }}
           MAX_IPO_PRICE: ${{ secrets.MAX_IPO_PRICE }}
           MEMBERS_INFO: ${{ secrets.MEMBERS_INFO }}
+          LOGIN_ONLY: ${{ inputs.login_only || false }}
         run: |
           echo "TELEGRAM_TOKEN=\"$TELEGRAM_TOKEN\"" > .env
           echo "TELEGRAM_CHAT_ID=\"$TELEGRAM_CHAT_ID\"" >> .env
           echo "KITTA=$KITTA" >> .env
           echo "MAX_IPO_PRICE=$MAX_IPO_PRICE" >> .env
+          echo "LOGIN_ONLY=$LOGIN_ONLY" >> .env
 
           SINGLE_MEMBER=$(echo "$MEMBERS_INFO" | jq -c "[.[${{ matrix.member_index }}]]")
           echo "MEMBERS_INFO='$SINGLE_MEMBER'" >> .env
@@ -42,48 +60,57 @@ jobs:
           echo "MEMBER_NAME=$MEMBER_NAME" >> $GITHUB_ENV
           echo "Environment configured for $MEMBER_NAME"
 
+      - name: Wait until MeroShare is reachable
+        id: site
+        run: |
+          for url in https://meroshare.cdsc.com.np/ https://webbackend.cdsc.com.np/api/meroShare/capital/; do
+            curl -fsS -o /dev/null --connect-timeout 15 --max-time 30 \
+              --retry 8 --retry-delay 30 --retry-all-errors --retry-max-time 270 "$url"
+          done
+        continue-on-error: true
+
       - name: Cypress run for ${{ env.MEMBER_NAME }}
         id: cypress
+        if: steps.site.outcome == 'success'
         uses: cypress-io/github-action@v6
         with:
           browser: chrome
         continue-on-error: true
 
-      - name: Notify IPO Application Status
+      - name: Report result
         if: always()
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SITE: ${{ steps.site.outcome }}
         run: |
           send_telegram() {
-            local msg="$1"
-            curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage" \
-              -H "Content-Type: application/json" \
-              -d "{\"chat_id\": \"${TELEGRAM_CHAT_ID}\", \"text\": \"${msg}\"}"
+            jq -n --arg chat "$TELEGRAM_CHAT_ID" --arg text "$1" '{chat_id: $chat, text: $text}' |
+              curl -sS -o /dev/null --max-time 30 -X POST "https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage" \
+                -H "Content-Type: application/json" -d @- || echo "::warning::Telegram message was not sent"
           }
 
-          RESULT_FILE="cypress/results/${{ env.MEMBER_NAME }}-result.json"
-
-          if [ -f "$RESULT_FILE" ]; then
+          RESULT_FILE="cypress/results/$MEMBER_NAME-result.json"
+          if [ "$SITE" != "success" ]; then
+            STATUS="site_unreachable"
+          elif [ -f "$RESULT_FILE" ]; then
             STATUS=$(jq -r '.status' "$RESULT_FILE")
-
-            if [ "$STATUS" = "applied" ]; then
-              COMPANY=$(jq -r '.appliedIPOs[0].company' "$RESULT_FILE")
-              SCRIP=$(jq -r '.appliedIPOs[0].scrip' "$RESULT_FILE")
-              MSG=$(printf "IPO Applied - ${{ env.MEMBER_NAME }}\n\nShare: %s (%s)\nStatus: Successfully Applied" "$COMPANY" "$SCRIP")
-              send_telegram "$MSG"
-
-            elif [ "$STATUS" = "failed" ]; then
-              COMPANY=$(jq -r '.appliedIPOs[0].company' "$RESULT_FILE")
-              ERR=$(jq -r '.appliedIPOs[0].message' "$RESULT_FILE")
-              MSG=$(printf "Application Failed - ${{ env.MEMBER_NAME }}\n\nShare: %s\nError: %s" "$COMPANY" "$ERR")
-              send_telegram "$MSG"
-
-            else
-              echo "Status: $STATUS - no notification needed"
-            fi
-
-          elif [ "${{ steps.cypress.outcome }}" = "failure" ]; then
-            MSG=$(printf "Login Failed - ${{ env.MEMBER_NAME }}\n\nPlease check credentials in GitHub Secrets (MEMBERS_INFO)")
-            send_telegram "$MSG"
+          else
+            STATUS="no_result"
           fi
+
+          DETAILS=""
+          if [ -f "$RESULT_FILE" ]; then
+            DETAILS=$(jq -r '([.appliedIPOs[] | "\(.company) (\(.scrip)): \(.status) - \(.message)"] + [.message | select(. != "")]) | join("\n")' "$RESULT_FILE")
+          fi
+
+          echo "Status: $STATUS"
+          case "$STATUS" in
+            login_ok|no_ipos|not_eligible|already_applied|over_price) ;;
+            applied)
+              send_telegram "IPO Applied - $MEMBER_NAME"$'\n\n'"$DETAILS" ;;
+            *)
+              send_telegram "IPO automation failed - $MEMBER_NAME ($STATUS)"$'\n\n'"$DETAILS"
+              echo "::error::Run failed with status $STATUS"
+              exit 1 ;;
+          esac
